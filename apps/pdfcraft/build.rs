@@ -33,6 +33,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PDFCRAFT_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=PDFCRAFT_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=PDFCRAFT_VERSION");
+    // The language and the renderer a build ships as its own default (a French, CPU-only build).
+    println!("cargo:rerun-if-env-changed=PDFCRAFT_DEFAULT_LANGUAGE");
+    println!("cargo:rerun-if-env-changed=PDFCRAFT_DEFAULT_RENDERER");
     println!("cargo:rustc-check-cfg=cfg(pdfcraft_nightly_v1)");
     let nightly = match std::env::var("PDFCRAFT_BUILD_CHANNEL").as_deref() {
         Ok("nightly-v1") => {

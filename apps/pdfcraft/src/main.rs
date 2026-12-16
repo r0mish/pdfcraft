@@ -520,14 +520,34 @@ enum RendererChoice {
     Wgpu,
     /// OpenGL only (`gl`, `opengl` or `glow`): for drivers where wgpu starts but misbehaves.
     Gl,
+    /// The CPU's own rasterizer only (`cpu`, `software` or `warp`): Direct3D 12's WARP in a Windows
+    /// session, and whatever software device wgpu finds elsewhere. No hardware GPU is used, so a
+    /// session without one (Remote Desktop Services, a virtual machine, a remote desk) draws the
+    /// same way as a machine with one, and page rasterization stays on the CPU either way
+    /// (`pdfcraft-render` draws pages with vello_cpu).
+    Cpu,
 }
 
 fn renderer_choice(value: Option<&str>) -> RendererChoice {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("wgpu") => RendererChoice::Wgpu,
-        Some("gl" | "opengl" | "glow") => RendererChoice::Gl,
-        _ => RendererChoice::Auto,
+    choice_from(value, option_env!("PDFCRAFT_DEFAULT_RENDERER"))
+}
+
+/// What `PDFCRAFT_RENDERER` asked for (`asked`), else what this binary was compiled to use
+/// (`compiled`, `PDFCRAFT_DEFAULT_RENDERER`), else [`RendererChoice::Auto`]. A build that ships one
+/// renderer says so in the binary, so the installed app draws the same way however it is launched,
+/// and an explicit `auto` still hands the choice back at run time.
+fn choice_from(asked: Option<&str>, compiled: Option<&str>) -> RendererChoice {
+    fn parse(value: &str) -> Option<RendererChoice> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "wgpu" => Some(RendererChoice::Wgpu),
+            "gl" | "opengl" | "glow" => Some(RendererChoice::Gl),
+            "cpu" | "software" | "warp" => Some(RendererChoice::Cpu),
+            "auto" => Some(RendererChoice::Auto),
+            // Anything else decides nothing, as if the variable were unset.
+            _ => None,
+        }
     }
+    asked.filter(|v| !v.trim().is_empty()).and_then(parse).or_else(|| compiled.and_then(parse)).unwrap_or(RendererChoice::Auto)
 }
 
 /// The control server's port and token from `--control <PORT>`, `--control-token`,
@@ -650,11 +670,26 @@ impl Launch {
 }
 
 /// The language the interface starts in: the last valid `--language`, else the saved preference,
-/// else the system's, as the app applies them once it is created.
+/// else the language this binary was compiled to open in, else the system's, as the app applies
+/// them once it is created.
 fn startup_lang(saved: Option<&str>, options: &[(String, String)]) -> pdfcraft_ui_egui::i18n::Lang {
+    startup_lang_in(saved, options, default_language())
+}
+
+/// `startup_lang` with the build's own language given: a build compiled for one language
+/// (`PDFCRAFT_DEFAULT_LANGUAGE`, how a French build opens in French on an English Windows Server)
+/// uses it only where neither the command line nor the saved preference chose one.
+fn startup_lang_in(saved: Option<&str>, options: &[(String, String)], compiled: Option<&'static str>) -> pdfcraft_ui_egui::i18n::Lang {
     use pdfcraft_ui_egui::i18n::{AUTO, Lang, normalize_pref};
     let given = options.iter().rev().filter(|(key, _)| key == "language").find_map(|(_, value)| normalize_pref(value));
-    Lang::from_pref(given.or_else(|| saved.and_then(normalize_pref)).unwrap_or(AUTO))
+    Lang::from_pref(given.or_else(|| saved.and_then(normalize_pref)).or(compiled).unwrap_or(AUTO))
+}
+
+/// The language this binary was compiled to open in (`PDFCRAFT_DEFAULT_LANGUAGE`), `None` in the
+/// builds that follow the system's language. A code whose catalogs aren't embedded falls back to
+/// the system's, as any other language preference does.
+fn default_language() -> Option<&'static str> {
+    option_env!("PDFCRAFT_DEFAULT_LANGUAGE").and_then(pdfcraft_ui_egui::i18n::normalize_pref)
 }
 
 /// Installs the framework runtime on eframe's context, with the root window's frame and the
@@ -930,13 +965,9 @@ fn notify_failed_update(app: &mut PdfCraftApp, paths: &craft_update::Paths) {
             error.to_owned()
         };
         log::warn!("the last update didn't install: {shown}");
-        // The toast holds one notice and `notify` replaces it: keep an earlier start-up notice,
-        // such as the software renderer's, above the reason instead of losing it.
-        let earlier = app.toast.take().map(|(message, _)| message);
+        // The notice centre holds several notices at once, so a start-up notice posted before this
+        // one (the software renderer's, say) stays above the reason instead of being replaced.
         app.notify_fmt("The last update didn't install: {error}", &[("error", &shown)]);
-        if let (Some(earlier), Some((message, _))) = (earlier, app.toast.as_mut()) {
-            *message = format!("{earlier}\n{message}");
-        }
     }
 }
 
@@ -987,8 +1018,17 @@ fn configure_gpu(native: &mut eframe::NativeOptions) {
         descriptor
     });
     let power_chosen = std::env::var_os("WGPU_POWER_PREF").is_some();
-    let explicit_renderer = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref()) == RendererChoice::Wgpu;
-    if !power_chosen {
+    let mode = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref());
+    let explicit_renderer = mode == RendererChoice::Wgpu;
+    // A CPU-only build picks its adapter itself, whatever `WGPU_POWER_PREF` says: drawing on a GPU
+    // is what it exists to avoid.
+    if mode == RendererChoice::Cpu {
+        setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        setup.instance_descriptor.backends = software_backends(cfg!(target_os = "windows"));
+        // Which adapter draws is the first question when a window stays black, here too: a session
+        // that fell back to a GPU says so rather than looking CPU-only.
+        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| select_software_adapter(adapters, surface)));
+    } else if !power_chosen {
         setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
         let displays = display_gpus();
         let compositor = compositor_gpu::compositor_gpu();
@@ -1028,14 +1068,67 @@ fn configure_gpu(native: &mut eframe::NativeOptions) {
             }));
         }
     }
-    if let Some(backends) =
-        automatic_windows_backends(cfg!(target_os = "windows"), std::env::var_os("WGPU_BACKEND").is_some(), power_chosen, explicit_renderer)
+    if mode != RendererChoice::Cpu
+        && let Some(backends) =
+            automatic_windows_backends(cfg!(target_os = "windows"), std::env::var_os("WGPU_BACKEND").is_some(), power_chosen, explicit_renderer)
     {
         setup.instance_descriptor.backends = backends;
     }
     if cfg!(target_os = "windows") {
         setup.instance_descriptor.backend_options.dx12.presentation_system = dx12_presentation(eframe::wgpu::Dx12SwapchainKind::from_env());
     }
+}
+
+/// The backends a CPU-only run may reach: Direct3D 12 alone on Windows, where WARP is a Direct3D
+/// 12 device and wgpu's OpenGL backend would go through the hardware driver instead; everywhere
+/// else whatever wgpu offers, since a software device there (lavapipe, llvmpipe) is what wgpu
+/// reports as a CPU adapter in the first place.
+fn software_backends(windows: bool) -> eframe::wgpu::Backends {
+    if windows { eframe::wgpu::Backends::DX12 } else { eframe::wgpu::Backends::all() }
+}
+
+/// The adapter a CPU-only run draws on: the software rasterizer wgpu enumerated, logged like every
+/// other choice. A Windows session always has one (WARP ships with the system); a machine where
+/// wgpu reports none draws through the usual ranking instead, saying so, because a window drawn
+/// on a GPU beats no window at all.
+fn select_software_adapter(adapters: &[eframe::wgpu::Adapter], surface: Option<&eframe::wgpu::Surface<'_>>) -> Result<eframe::wgpu::Adapter, String> {
+    let usable: Vec<&eframe::wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
+    let infos: Vec<(u32, u32, eframe::wgpu::DeviceType, eframe::wgpu::Backend)> = usable
+        .iter()
+        .map(|a| {
+            let info = a.get_info();
+            (info.vendor, info.device, info.device_type, info.backend)
+        })
+        .collect();
+    let software = pick_software_adapter(&infos);
+    let picked = software.or_else(|| pick_adapter(&infos, &[], None)).and_then(|i| usable.get(i)).map(|a| (*a).clone());
+    match &picked {
+        Some(a) if software.is_some() => {
+            let info = a.get_info();
+            log::info!("drawing on the CPU's own rasterizer: {} ({:?}, {:?})", info.name, info.device_type, info.backend);
+        }
+        Some(a) => log::warn!(
+            "this session has no software rasterizer wgpu can draw with; drawing on {} ({:?}, {:?}) instead, so the CPU-only setting is not in force",
+            a.get_info().name,
+            a.get_info().device_type,
+            a.get_info().backend
+        ),
+        None => log::warn!("no adapter can draw to this window; {} were considered", usable.len()),
+    }
+    picked.ok_or_else(|| "no adapter can draw to this window".to_string())
+}
+
+/// The index of the software rasterizer among `adapters`: the one wgpu reports as a CPU, Direct3D
+/// 12's WARP before an OpenGL or Vulkan one, so a Windows session never reaches for a driver its
+/// server may not have. A session with no software adapter at all gives `None`.
+fn pick_software_adapter(adapters: &[(u32, u32, eframe::wgpu::DeviceType, eframe::wgpu::Backend)]) -> Option<usize> {
+    use eframe::wgpu::{Backend, DeviceType};
+    adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, kind, _))| *kind == DeviceType::Cpu)
+        .min_by_key(|(_, (_, _, _, backend))| usize::from(*backend != Backend::Dx12))
+        .map(|(index, _)| index)
 }
 
 /// A power preference delegates adapter ranking to wgpu, bypassing the selector that declines

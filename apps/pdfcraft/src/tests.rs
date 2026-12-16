@@ -634,3 +634,50 @@ fn start_up_and_the_panic_hook_never_use_eprintln() {
         offenders.join("\n")
     );
 }
+
+#[test]
+fn a_cpu_only_build_draws_on_the_software_rasterizer() {
+    use super::{RendererChoice, choice_from, pick_software_adapter, software_backends};
+    use eframe::wgpu::{Backend, Backends, DeviceType};
+
+    // A build that ships one renderer says so in the binary; `auto` given at run time hands the
+    // choice back to the machine, and a named renderer at run time wins over the build's.
+    assert_eq!(choice_from(None, None), RendererChoice::Auto);
+    assert_eq!(choice_from(Some("cpu"), None), RendererChoice::Cpu);
+    for named in ["software", " WARP ", "cpu"] {
+        assert_eq!(choice_from(Some(named), Some("wgpu")), RendererChoice::Cpu, "{named}");
+    }
+    assert_eq!(choice_from(None, Some("cpu")), RendererChoice::Cpu);
+    assert_eq!(choice_from(Some("auto"), Some("cpu")), RendererChoice::Auto);
+    assert_eq!(choice_from(Some("wgpu"), Some("cpu")), RendererChoice::Wgpu);
+
+    // Direct3D 12 alone on Windows: WARP is a Direct3D 12 device, and wgpu's OpenGL backend there
+    // would reach the hardware driver this mode exists to avoid.
+    assert_eq!(software_backends(true), Backends::DX12);
+    assert_eq!(software_backends(false), Backends::all());
+
+    // The software rasterizer is chosen even next to a GPU, and a Direct3D 12 one before a
+    // software OpenGL device.
+    const GPU: (u32, u32, DeviceType, Backend) = (0x10de, 0x2484, DeviceType::DiscreteGpu, Backend::Dx12);
+    const WARP: (u32, u32, DeviceType, Backend) = (0x1414, 0x008c, DeviceType::Cpu, Backend::Dx12);
+    const LLVMPIPE: (u32, u32, DeviceType, Backend) = (0x10005, 0x0000, DeviceType::Cpu, Backend::Gl);
+    assert_eq!(pick_software_adapter(&[GPU, WARP, LLVMPIPE]), Some(1));
+    assert_eq!(pick_software_adapter(&[LLVMPIPE, GPU, WARP]), Some(2));
+    assert_eq!(pick_software_adapter(&[WARP, LLVMPIPE]), Some(0));
+    // A session wgpu reports no software device for: the caller falls back and says so.
+    assert_eq!(pick_software_adapter(&[GPU]), None);
+    assert_eq!(pick_software_adapter(&[]), None);
+}
+
+#[test]
+fn a_language_build_opens_in_its_language_before_the_systems() {
+    use pdfcraft_ui_egui::i18n::Lang;
+    let en = |lang: Lang| lang.code() == "en";
+    // English is the one language every build embeds, so the fallback order is testable here.
+    assert!(en(super::startup_lang_in(None, &[], Some("en"))), "a build compiled for English opens in English");
+    // Neither an unknown saved preference nor an unknown `--language` beats the build's language.
+    assert!(en(super::startup_lang_in(Some("xx"), &[], Some("en"))));
+    assert!(en(super::startup_lang_in(None, &[("language".to_string(), "xx".to_string())], Some("en"))));
+    // A build with no language of its own follows the machine, saved preference first.
+    assert!(en(super::startup_lang_in(Some("en"), &[], None)));
+}

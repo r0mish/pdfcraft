@@ -190,6 +190,35 @@ neither the MSI nor the portable zip needs the Visual C++ redistributable.
 
 Locally: `dotnet tool install -g wix --version 5.0.2`, then `pwsh packaging/windows/package.ps1 -Arch x64`.
 
+#### French, CPU-only builds
+
+`packaging/windows/fr-cpu.ps1 -Arch x64` builds the same MSI and portable zip from the same sources,
+with two defaults compiled into the binaries and the French catalogs embedded:
+
+- `PDFCRAFT_DEFAULT_LANGUAGE=fr` (`apps/pdfcraft/src/main.rs`, `startup_lang_in`) makes the interface
+  open in French wherever neither `--language` nor the saved preference chose a language, so the app
+  is French on an English Windows Server too. A language whose catalogs aren't embedded falls back
+  to the system's as any other preference does; the picker in Preferences still offers every
+  embedded language.
+- `PDFCRAFT_DEFAULT_RENDERER=cpu` (`configure_gpu`, `choice_from`) draws the window on the software
+  rasterizer: Direct3D 12's WARP, which every Windows ships, so a Remote Desktop Services session, a
+  virtual machine or a desktop with no GPU renders like one with a GPU. Only Direct3D 12 is
+  enumerated, no hardware adapter is picked even when one exists, and a fallback to a GPU is logged
+  as a warning rather than passing silently. `PDFCRAFT_RENDERER=wgpu|gl|auto` at launch still
+  overrides it (`auto` hands the choice back to the machine for that run). Page rasterization is on
+  the CPU in every build; this setting is the window's compositor.
+- `CRAFT_I18N_DIR` is resolved to a checkout of storytold/craft-i18n at the commit in
+  `craft-i18n.rev` (fetched beside the repository when missing), and `CRAFT_I18N_REQUIRED=1` makes
+  the build fail rather than ship an English-only binary.
+
+Remote Desktop Services: install per machine for every user (`msiexec /i <msi> ALLUSERS=1 /qn`), or
+let the first page choose "everyone". Settings, logs, crash recovery and the single-instance socket
+are already per user and per session (`%APPDATA%`, `%LOCALAPPDATA%\PdfCraft\instance-<session>.sock`),
+so several users on one server never share state, hand a file to each other's window, or take each
+other's autosave locks. The CPU renderer is what a session without a GPU needs; nothing in this
+build asks for a GPU driver.
+
+
 ### Linux
 
 `packaging/linux/package.sh` stages one FHS tree (both binaries, the desktop entry, hicolor icons,
